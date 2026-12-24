@@ -36,11 +36,13 @@ CalibrationChecker::CalibrationChecker(cv::Size board_size, float square_size,
 }
 
 bool CalibrationChecker::testSample(const std::vector<cv::Point2f>& corners,
-                                    cv::Size image_size) {
+                                    cv::Size image_size, bool log_rejection) {
   DetectedBoardParams params = getDetectedBoardParams(corners, image_size);
 
   if (params.size < 0 || params.skew < 0) {
-    std::cout << " * Sample rejected." << std::endl;
+    if (log_rejection) {
+      std::cout << " * Sample rejected." << std::endl;
+    }
     return false;  // Invalid parameters
   }
 
@@ -60,7 +62,9 @@ bool CalibrationChecker::testSample(const std::vector<cv::Point2f>& corners,
     return true;
   }
 
-  std::cout << " * Sample rejected." << std::endl;
+  if (log_rejection) {
+    std::cout << " * Sample rejected." << std::endl;
+  }
   return false;
 }
 

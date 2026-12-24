@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
@@ -66,6 +67,20 @@ const float min_target_area = 0.02f;  // Ignore checkerboards smaller than this
 const double min_sharpness = 100.0;  // Laplacian variance threshold — frames below
                                      // this are considered blurry and rejected
 
+/// Auto capture (enabled with the '--auto_capture' option or the 'a' key)
+// A sample is saved without any key press when the target is held still.
+const double default_auto_capture_interval =
+    1.0;  // Seconds between two automatic capture attempts
+const double auto_steady_time =
+    0.4;  // Seconds the target must stay still before an automatic capture
+const double auto_max_target_speed =
+    0.02;  // Max speed of the target corners, in image widths per second, to
+           // consider the target still (~38 px/s on a 1920 px wide image)
+const double auto_max_frame_gap =
+    0.5;  // Seconds. The target speed is not trusted over longer frame gaps
+const double auto_feedback_time =
+    0.6;  // Seconds the "sample saved" feedback stays on screen
+
 // Debug
 bool verbose = false;
 int sdk_verbose = 0;
@@ -85,11 +100,70 @@ void scaleKP(std::vector<cv::Point2f>& pts, cv::Size in, cv::Size out) {
   }
 }
 
+// Tracks the motion of the target corners between consecutive frames to tell
+// when the target is held still. Used by the auto capture mode to avoid saving
+// frames affected by motion blur.
+class TargetMotionTracker {
+ public:
+  // Forget the target, e.g. when it is not detected in one of the images
+  void reset() {
+    prev_l_.clear();
+    prev_r_.clear();
+    steady_since_ = -1.0;
+  }
+
+  // Updates the tracker with the corners detected in the left and right images
+  // at the time `t` [sec]. `image_width` is the width of the images the corners
+  // were detected in.
+  // Returns true if the target stayed still for at least `auto_steady_time`.
+  bool update(const std::vector<cv::Point2f>& pts_l,
+              const std::vector<cv::Point2f>& pts_r, double t,
+              double image_width) {
+    bool still = false;
+    const double dt = t - prev_t_;
+    if (!prev_l_.empty() && prev_l_.size() == pts_l.size() &&
+        prev_r_.size() == pts_r.size() && dt > 0.0 &&
+        dt < auto_max_frame_gap) {
+      const double motion = std::max(meanDisplacement(pts_l, prev_l_),
+                                     meanDisplacement(pts_r, prev_r_));
+      still = (motion / dt) / image_width < auto_max_target_speed;
+    }
+
+    if (!still) {
+      steady_since_ = -1.0;
+    } else if (steady_since_ < 0.0) {
+      steady_since_ = prev_t_;
+    }
+
+    prev_l_ = pts_l;
+    prev_r_ = pts_r;
+    prev_t_ = t;
+
+    return steady_since_ >= 0.0 && (t - steady_since_) >= auto_steady_time;
+  }
+
+ private:
+  static double meanDisplacement(const std::vector<cv::Point2f>& a,
+                                 const std::vector<cv::Point2f>& b) {
+    double sum = 0.0;
+    for (size_t i = 0; i < a.size(); i++) {
+      sum += cv::norm(a[i] - b[i]);
+    }
+    return sum / static_cast<double>(a.size());
+  }
+
+  std::vector<cv::Point2f> prev_l_, prev_r_;
+  double prev_t_ = 0.0;
+  double steady_since_ = -1.0;  // Negative when the target is not still
+};
+
 struct Args {
   std::string app_name;
   std::string svo_path = "";
   bool is_radtan_lens = true;
   bool is_zed_x_one_virtual_stereo = false;
+  bool auto_capture = false;
+  double auto_capture_interval = default_auto_capture_interval;
   int left_camera_id = -1;
   int right_camera_id = -1;
   int left_camera_sn = -1;
@@ -122,6 +196,12 @@ struct Args {
         square_size = std::stof(argv[++i]);
       } else if (arg == "--use_stored_values") {
         use_stored_images = true;
+      } else if (arg == "--auto_capture") {
+        auto_capture = true;
+        // The capture interval is optional
+        if (i + 1 < argc && argv[i + 1][0] != '-') {
+          auto_capture_interval = std::max(0.0, std::stod(argv[++i]));
+        }
       } else if (arg == "--help" || arg == "-h") {
         std::cout << "Usage: " << argv[0] << " [options]" << std::endl;
         std::cout << "  --h_edges <value>      Number of horizontal inner "
@@ -150,6 +230,13 @@ struct Args {
         std::cout << "  --right_sn <sn>   S/N of the right camera if using "
                      "virtual stereo."
                   << std::endl;
+        std::cout << "  --auto_capture [sec]  Save a sample automatically "
+                     "when the target is held still,"
+                  << std::endl
+                  << "                        at most once every [sec] seconds "
+                     "(default: "
+                  << default_auto_capture_interval
+                  << "). No key press required." << std::endl;
         std::cout << "  --help, -h        Show this help message." << std::endl
                   << std::endl;
         std::cout << "Examples:" << std::endl;
@@ -176,6 +263,14 @@ struct Args {
             << "  " << argv[0]
             << " --fisheye --virtual --left_sn 301528071 --right_sn 300473441"
             << std::endl;
+        std::cout << std::endl
+                  << "* Virtual Stereo Camera with hands-free auto capture "
+                     "(one sample per second at most):"
+                  << std::endl;
+        std::cout << "  " << argv[0]
+                  << " --virtual --left_sn 301528071 --right_sn 300473441 "
+                     "--auto_capture 1.0"
+                  << std::endl;
         std::cout << std::endl;
         exit(0);
       }
@@ -426,6 +521,20 @@ int main(int argc, char* argv[]) {
     bool low_target_variability_on_last_pics = false;
     bool blurry_images = false;
 
+    // Auto capture status
+    bool auto_capture = args.auto_capture;
+    TargetMotionTracker motion_tracker;
+    const auto start_time = std::chrono::steady_clock::now();
+    double last_auto_attempt_time = 0.0;  // [sec] from start_time
+    double last_save_time = -1.0;         // [sec] from start_time
+
+    if (auto_capture) {
+      std::cout << " * Auto capture enabled: a sample is saved when the target "
+                   "is held still (at most one every "
+                << args.auto_capture_interval
+                << " sec). Press 'a' to toggle it." << std::endl;
+    }
+
     const std::string window_name = "ZED Calibration";
     cv::namedWindow(window_name, cv::WINDOW_KEEPRATIO);
     cv::resizeWindow(window_name, display_size.width * 2,
@@ -440,8 +549,13 @@ int main(int argc, char* argv[]) {
 
       const cv::Scalar info_color = cv::Scalar(50, 210, 50);
       const cv::Scalar warn_color = cv::Scalar(0, 50, 250);
+      const cv::Scalar hold_color = cv::Scalar(0, 200, 255);
 
       if (zed_camera.grab() == sl::ERROR_CODE::SUCCESS) {
+        const double now = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - start_time)
+                               .count();
+
         zed_camera.retrieveImage(zed_imageL, sl::VIEW::LEFT_UNRECTIFIED_BGR);
         zed_camera.retrieveImage(zed_imageR, sl::VIEW::RIGHT_UNRECTIFIED_BGR);
 
@@ -466,7 +580,45 @@ int main(int argc, char* argv[]) {
           drawChessboardCorners(rgb2_d, cv::Size(h_edges, v_edges),
                                 cv::Mat(pts_r), found_r);
         }
-        
+
+        // ----> Auto capture: check if the target is held still <---- //
+        bool target_steady = false;
+        if (found_l && found_r) {
+          target_steady =
+              motion_tracker.update(pts_l, pts_r, now, display_size.width);
+        } else {
+          motion_tracker.reset();
+        }
+
+        std::string auto_status;
+        cv::Scalar auto_color = warn_color;
+        if (auto_capture) {
+          if (!target_steady) {
+            // The warnings refer to the pose the target was held in
+            low_target_variability_on_last_pics = false;
+            blurry_images = false;
+          }
+
+          if (last_save_time >= 0.0 &&
+              now - last_save_time < auto_feedback_time) {
+            auto_status = "sample #" + std::to_string(image_count) + " saved";
+            auto_color = info_color;
+          } else if (!found_l || !found_r) {
+            auto_status = "target not detected in both images";
+          } else if (!target_steady) {
+            auto_status = "hold the target still...";
+            auto_color = hold_color;
+          } else if (blurry_images) {
+            auto_status = "images too blurry";
+          } else if (low_target_variability_on_last_pics) {
+            auto_status = "too similar to a saved pose or too small, move it";
+          } else {
+            auto_status = "capturing...";
+            auto_color = info_color;
+          }
+        }
+        // <---- Auto capture: check if the target is held still ---- //
+
         if (image_stack_horizontal) {
           cv::hconcat(rgb_d_fill, rgb2_d, display);
         } else {
@@ -522,8 +674,11 @@ int main(int argc, char* argv[]) {
 
           cv::putText(
               rendering_image,
-              "Press 's' or the spacebar to save the current frames when "
-              "the target is visible in both images.",
+              auto_capture
+                  ? "Hold the target still in both images to save the frames. "
+                    "Press 'a' for manual mode, 's' to force a save."
+                  : "Press 's' or the spacebar to save the current frames when "
+                    "the target is visible in both images.",
               cv::Point(10, display.size[0] + 25), cv::FONT_HERSHEY_SIMPLEX,
               0.7, info_color, 1);
 
@@ -590,6 +745,22 @@ int main(int argc, char* argv[]) {
           ss_status << "Sample Collection Status";
           cv::putText(rendering_image, ss_status.str(), cv::Point(10, v_pos),
                       cv::FONT_HERSHEY_SIMPLEX, font_scale, info_color, 2);
+
+          // Auto capture status, also shown as a colored frame around the
+          // images to be readable from a distance
+          if (auto_capture) {
+            cv::putText(rendering_image, "AUTO CAPTURE: " + auto_status,
+                        cv::Point(h_pos + 2 * h_space, v_pos),
+                        cv::FONT_HERSHEY_SIMPLEX, font_scale, auto_color, 2);
+            cv::rectangle(rendering_image, cv::Point(0, 0),
+                          cv::Point(display.size[1] - 1, display.size[0] - 1),
+                          auto_color, 6);
+          } else {
+            cv::putText(rendering_image,
+                        "Auto capture: OFF (press 'a' to enable)",
+                        cv::Point(h_pos + 2 * h_space, v_pos),
+                        cv::FONT_HERSHEY_SIMPLEX, font_scale, info_color, 1);
+          }
 
           ss_status.str("");
           v_pos += v_space;
@@ -666,8 +837,32 @@ int main(int argc, char* argv[]) {
           break;
         }
 
-        if ((key == 's' || key == 'S') || key == ' ') {
-          std::cout << "*** New acquisition triggered ***" << std::endl;
+        if (key == 'a' || key == 'A') {
+          auto_capture = !auto_capture;
+          last_auto_attempt_time = now;
+          std::cout << " * Auto capture "
+                    << (auto_capture ? "enabled" : "disabled") << std::endl;
+        }
+
+        const bool manual_trigger = (key == 's' || key == 'S') || key == ' ';
+        // Automatic trigger: the target is still in both images and the capture
+        // interval elapsed since the last attempt
+        const bool auto_trigger =
+            auto_capture && target_steady &&
+            (now - last_auto_attempt_time) >= args.auto_capture_interval;
+
+        if (manual_trigger || auto_trigger) {
+          // A rejected automatic capture is retried at each interval while the
+          // target is held in the same pose: log the reason only the first time
+          const bool log_blurry = manual_trigger || !blurry_images;
+          const bool log_rejected =
+              manual_trigger || !low_target_variability_on_last_pics;
+
+          if (manual_trigger) {
+            std::cout << "*** New acquisition triggered ***" << std::endl;
+          } else {
+            last_auto_attempt_time = now;
+          }
 
           missing_target_on_last_pics = !found_r || !found_l;
           blurry_images = false;
@@ -685,13 +880,16 @@ int main(int argc, char* argv[]) {
             double sharpness_r = computeSharpness(rgb_r);
             blurry_images = sharpness_l < min_sharpness || sharpness_r < min_sharpness;
             if (blurry_images) {
-              std::cerr << "  ! Images too blurry (L=" << std::fixed
-                        << std::setprecision(1) << sharpness_l
-                        << " R=" << sharpness_r
-                        << ", min=" << min_sharpness << "). Hold still and retry."
-                        << std::endl;
-            } else if (checker.testSample(pts_l, cv::Size(camera_resolution.width,
-                                                   camera_resolution.height))) {
+              if (log_blurry) {
+                std::cerr << "  ! Images too blurry (L=" << std::fixed
+                          << std::setprecision(1) << sharpness_l
+                          << " R=" << sharpness_r << ", min=" << min_sharpness
+                          << "). Hold still and retry." << std::endl;
+              }
+            } else if (checker.testSample(pts_l,
+                                          cv::Size(camera_resolution.width,
+                                                   camera_resolution.height),
+                                          log_rejected)) {
               low_target_variability_on_last_pics = false;
 
               // saves the images
@@ -711,6 +909,11 @@ int main(int argc, char* argv[]) {
                                std::to_string(image_count) + ".png'"
                         << std::endl;
               image_count++;
+              last_save_time = now;
+              if (auto_trigger) {
+                // Audible feedback, if the terminal bell is enabled
+                std::cout << '\a' << std::flush;
+              }
 
               if (checker.evaluateSampleCollectionStatus(
                       size_score, skew_score, pos_score_x, pos_score_y,
@@ -732,11 +935,13 @@ int main(int argc, char* argv[]) {
                                          max_by, (image_count >= 2));
               addNewCheckerboardPoly(coverage_indicator, scaled_pts_l);
             } else {
-              std::cout << "  ! Checkerboard detected, but sample not valid. "
-                           "Please try again "
-                           "with a new position/orientation, not similar to "
-                           "other acquisitions."
-                        << std::endl;
+              if (log_rejected) {
+                std::cout << "  ! Checkerboard detected, but sample not valid. "
+                             "Please try again "
+                             "with a new position/orientation, not similar to "
+                             "other acquisitions."
+                          << std::endl;
+              }
               low_target_variability_on_last_pics = true;
             }
           } else {

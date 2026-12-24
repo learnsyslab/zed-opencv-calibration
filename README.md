@@ -66,6 +66,8 @@ Usage: ./zed_mono_calibration [options]
   --fisheye              Use fisheye lens model.
   --id <id>              Camera ID of the ZED X One.
   --sn <sn>              Serial number of the ZED X One.
+  --auto_capture [sec]   Save a sample automatically when the target is held still,
+                         at most once every [sec] seconds (default: 1.0). No key press required.
   --help, -h             Show this help message.
 ```
 
@@ -87,13 +89,17 @@ Usage: ./zed_mono_calibration [options]
 
   `./zed_mono_calibration --fisheye --h_edges 12 --v_edges 9 --square_size 30.0`
 
+- ZED X One with hands-free **auto capture** (at most one sample per second):
+
+  `./zed_mono_calibration --auto_capture 1.0`
+
 >:pushpin: **Note**: You can obtain the serial number or ID of connected ZED X One cameras by running `ZED_Explorer --all`.
 
 #### Monocular Calibration Process
 
 The process follows the same two-phase approach as stereo calibration:
 
-1. **Data Acquisition**: Move the checkerboard in front of the camera to capture diverse views. Press **Spacebar** or **S** to save a frame when the board is visible and sharp. The tool enforces quality checks (sharpness, sample diversity) and shows real-time X/Y coverage, size range, and skew scores.
+1. **Data Acquisition**: Move the checkerboard in front of the camera to capture diverse views. Press **Spacebar** or **S** to save a frame when the board is visible and sharp. The tool enforces quality checks (sharpness, sample diversity) and shows real-time X/Y coverage, size range, and skew scores. If you cannot reach the keyboard while holding the target, use the `--auto_capture [sec]` option or press the **A** key to save the frames automatically when the board is held still (see [Hands-free Auto Capture](#hands-free-auto-capture)).
 
 2. **Calibration Computation**: Once sufficient data is collected (all metrics at 100% with the minimum number of samples, or the maximum sample count reached), the tool computes the calibration and saves two output files:
 
@@ -196,6 +202,8 @@ Usage: ./zed_stereo_calibration [options]
   --right_id <id>        Id of the right camera if using virtual stereo.
   --left_sn <sn>         S/N of the left camera if using virtual stereo.
   --right_sn <sn>        S/N of the right camera if using virtual stereo.
+  --auto_capture [sec]   Save a sample automatically when the target is held still,
+                         at most once every [sec] seconds (default: 1.0). No key press required.
   --help, -h             Show this help message.
 ```
 
@@ -217,6 +225,10 @@ Usage: ./zed_stereo_calibration [options]
 
   `./zed_stereo_calibration --fisheye --virtual --left_sn <serial_number> --right_sn <serial_number>`
 
+- Virtual Stereo Camera with hands-free **auto capture** (at most one sample per second):
+
+  `./zed_stereo_calibration --virtual --left_sn <serial_number> --right_sn <serial_number> --auto_capture 1.0`
+
 >:pushpin: **Note**: You can easily obtain the serial numbers or the IDs of your connected ZED cameras by running the following command:
 >
 > ```bash
@@ -236,6 +248,20 @@ When the checkerboard is placed in a position that you want to capture, press th
 
 - If the checkerboard is detected in the image(s), and the captured data are different enough from the previously captured images, the data is accepted, and the quality indicators are updated.
 - If the data is not accepted, a message is displayed in the GUI output indicating the reason (e.g., checkerboard not detected, not enough variation, etc.).
+
+##### Hands-free Auto Capture
+
+If you cannot reach the keyboard while holding the target (e.g., a large or heavy checkerboard), start the tool with the `--auto_capture [sec]` option, or press the **A** key in the GUI to toggle the auto capture mode. This mode is available in both the stereo and the monocular calibration tools.
+
+In auto capture mode, the images are saved without any key press as soon as the checkerboard is detected in both images (in the image, for the monocular tool) and it is **held still** for about half a second. The tool waits for the target to stop moving to avoid saving frames affected by motion blur. A new capture is attempted at most once every `[sec]` seconds (default: 1.0), and the same quality checks of the manual mode are applied (sharpness, difference from the previously captured images).
+
+The workflow is: move the checkerboard to a new pose, hold it still until the sample is saved, then move it to the next pose. The current status is displayed in the GUI and by the color of the frame drawn around the images, so that it can be read from a distance:
+
+- **Green**: a sample has just been saved (the terminal bell also rings, if enabled). Move the target to the next pose.
+- **Yellow**: the target is detected, but it is moving. Hold it still.
+- **Red**: the target is not detected (in both images, for the stereo tool), or the sample was rejected (too similar to a previously saved pose, too small, or blurry). Move the target to a different pose.
+
+The **Spacebar** and the **S** key still work in auto capture mode to force a capture attempt.
 
 The blue dots that appear on the left image indicate the center of each checkerboard that has been detected and accepted so far. The size of the dots indicates the relative size of the checkerboard in the image (bigger dots mean closer to the camera).
 

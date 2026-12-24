@@ -46,8 +46,10 @@ class CalibrationChecker {
                      bool verbose = false);
   ~CalibrationChecker() = default;
 
-  // Test if the detected corners form a valid sample
-  bool testSample(const std::vector<cv::Point2f>& corners, cv::Size image_size);
+  // Test if the detected corners form a valid sample.
+  // Set `log_rejection` to false to not log the rejected samples.
+  bool testSample(const std::vector<cv::Point2f>& corners, cv::Size image_size,
+                  bool log_rejection = true);
 
   // Retrieve valid corners
   const std::vector<std::vector<cv::Point2f>>& getValidCorners() const {
